@@ -1,7 +1,7 @@
 """Pure scoring logic, kept separate from the Streamlit UI so it can be tested."""
 
 import math
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 BENCH = {"BE", "IR"}
 GAME_LENGTH = timedelta(hours=3, minutes=15)   # rough wall-clock length of an NFL game
@@ -42,6 +42,54 @@ def _player(slot, name, pts, proj, played):
             "played": played, "starter": slot not in BENCH}
 
 
+# Week 15 of the 2026 NFL season started Tuesday, Dec 15 (TNF was Thu, Dec 17).
+WEEK_ANCHOR = (15, date(2026, 12, 15))
+
+
+def nfl_week_today(today=None):
+    """The real NFL week from the calendar (weeks roll over on Tuesdays, US Eastern)."""
+    today = today or (datetime.now(timezone.utc) - timedelta(hours=5)).date()
+    week, start = WEEK_ANCHOR
+    return week + (today - start).days // 7
+
+
+def _pro_schedule(league, week):
+    """{pro team abbreviation: kickoff time} for an NFL week. Empty if unavailable."""
+    try:
+        from espn_api.football.constant import PRO_TEAM_MAP
+        raw = league._get_pro_schedule(week)
+        return {PRO_TEAM_MAP.get(tid): datetime.fromtimestamp(d / 1000.0) for tid, (_, d) in raw.items()}
+    except Exception:
+        return {}
+
+
+def roster_lineups(league, week, now=None):
+    """Every team's lineup and live points for one NFL week, straight from ESPN rosters.
+
+    Works for any week, even ones ESPN's own league schedule doesn't cover
+    (box scores silently fall back to an older week in that case).
+    """
+    from espn_api.football.player import Player
+
+    data = league.espn_request.league_get(params={"view": ["mTeam", "mRoster"], "scoringPeriodId": week})
+    owners = {getattr(t, "team_id", None): owner_name(t) for t in league.teams}
+    schedule = _pro_schedule(league, week)
+    out = {}
+    for t in data.get("teams", []):
+        name = t.get("name", "Unknown")          # same rule espn_api uses for team_name
+        if name == "Unknown":
+            name = "%s %s" % (t.get("location", "Unknown"), t.get("nickname", "Unknown"))
+        players = []
+        for entry in t.get("roster", {}).get("entries", []):
+            p = Player(entry, league.year)
+            wk = p.stats.get(week) or {}
+            gd = schedule.get(p.proTeam)
+            players.append(_player(p.lineupSlot, p.name, wk.get("points"), wk.get("projected_points"),
+                                   game_fraction(gd, bool(schedule) and gd is None, now)))
+        out[name] = {"owner": owners.get(t.get("id"), ""), "players": players}
+    return out
+
+
 def lineups_from_league(league, week, now=None):
     """{team_name: {"owner": str, "players": [player dicts, starters then bench]}}.
 
@@ -50,7 +98,8 @@ def lineups_from_league(league, week, now=None):
     fall back to their current roster and lineup slots.
     """
     out = {}
-    for box in league.box_scores(week):
+    espn_week = getattr(league, "current_week", week)
+    for box in (league.box_scores(week) if week <= espn_week else []):
         for team, lineup in ((box.home_team, box.home_lineup), (box.away_team, box.away_lineup)):
             if team and hasattr(team, "team_name"):
                 out[team.team_name] = {
@@ -63,14 +112,16 @@ def lineups_from_league(league, week, now=None):
                 }
 
     missing = [t for t in league.teams if t.team_name not in out]
-    schedule = {}
-    if missing and hasattr(league, "_get_pro_schedule"):
+    if missing and hasattr(league, "espn_request"):
         try:
-            from espn_api.football.constant import PRO_TEAM_MAP
-            raw = league._get_pro_schedule(week)
-            schedule = {PRO_TEAM_MAP.get(tid): datetime.fromtimestamp(d / 1000.0) for tid, (_, d) in raw.items()}
+            fetched = roster_lineups(league, week, now)
+            for t in missing:
+                if t.team_name in fetched:
+                    out[t.team_name] = fetched[t.team_name]
+            missing = [t for t in league.teams if t.team_name not in out]
         except Exception:
-            schedule = {}
+            pass
+    schedule = _pro_schedule(league, week) if missing and hasattr(league, "_get_pro_schedule") else {}
     for team in missing:
         players = []
         for p in team.roster:
@@ -199,7 +250,8 @@ def matchup_over_weeks(lbw, a, b, weeks, current_week):
     ta, tb = team_over_weeks(lbw, a, weeks, current_week), team_over_weeks(lbw, b, weeks, current_week)
     missing = [n for n, t in ((a, ta), (b, tb)) if t is None and n is not None]
     pa_all, pb_all = (ta or {}).get("all", []), (tb or {}).get("all", [])
-    (sa, pa), (sb, pb) = totals(pa_all), totals(pb_all)
+    sa, sb = totals(pa_all)[0], totals(pb_all)[0]
+    pa, pb = round(outlook(pa_all)[0], 2), round(outlook(pb_all)[0], 2)   # live projection, like ESPN
     wp = win_probability(pa_all, pb_all) if (ta and tb) else None
     status = status_of(pa_all, pb_all, weeks, current_week) if (ta and tb) else "upcoming"
     leader = a if sa > sb else b if sb > sa else None

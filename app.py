@@ -5,7 +5,7 @@ import time
 
 import streamlit as st
 
-from scoring import evaluate_bracket, lineups_from_league
+from scoring import evaluate_bracket, lineups_from_league, nfl_week_today
 
 # =============================================================================
 # EDIT THIS: your league and bracket. Use ESPN team names.
@@ -169,20 +169,28 @@ def creds():
         return (LEAGUE_ID, None, None) if LEAGUE_ID else None
 
 
+def now_et():
+    """Current time in US Eastern (standard time), same on any server."""
+    from datetime import datetime, timedelta, timezone
+    return (datetime.now(timezone.utc) - timedelta(hours=5)).strftime("%I:%M:%S %p").lstrip("0")
+
+
 ALL_WEEKS = sorted({w for m in BRACKET for w in m["weeks"]})
 
 
 @st.cache_data(ttl=REFRESH_SECONDS, show_spinner=False)
 def fetch_all():
-    """(current NFL week, {week: lineups}) for every bracket week ESPN has data for."""
+    """(current NFL week, {week: lineups}, fetched-at time) for every bracket week ESPN has data for."""
     c = creds()
     if c is None:
-        return demo_data()
+        week, data = demo_data()
+        return week, data, now_et()
     from espn_api.football import League
 
     league_id, s2, swid = c
     league = League(league_id=league_id, year=YEAR, espn_s2=s2, swid=swid)
-    current = league.current_week
+    # ESPN caps current_week at the league's own schedule, so also use the real calendar week.
+    current = max(league.current_week, nfl_week_today())
     lbw = {}
     for w in ALL_WEEKS:
         if w <= current:
@@ -191,7 +199,7 @@ def fetch_all():
             except Exception:
                 if w == current:
                     raise
-    return current, lbw
+    return current, lbw, now_et()
 
 
 def demo_data():
@@ -433,7 +441,7 @@ if creds() is None:
 @st.fragment(run_every=REFRESH_SECONDS)
 def board():
     try:
-        current, lbw = fetch_all()
+        current, lbw, fetched = fetch_all()
     except Exception as e:
         st.error(f"Couldn't reach ESPN right now. Try again in a minute. ({type(e).__name__})")
         return
@@ -442,8 +450,11 @@ def board():
         bracket_view(results)
     else:
         scoreboard(results, current, lbw)
-    st.caption(f"Updated {time.strftime('%I:%M %p')} · refreshes every {REFRESH_SECONDS}s · "
-               "win % is an estimate from ESPN projections")
+    st.caption(f"ESPN data as of {fetched} ET · refreshes every {REFRESH_SECONDS}s · "
+               "projections and win % update live as games are played")
+    if st.button("Refresh now", key="refresh"):
+        fetch_all.clear()
+        st.rerun(scope="fragment")
 
 
 board()
